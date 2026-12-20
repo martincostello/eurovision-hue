@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Martin Costello, 2025. All rights reserved.
 // Licensed under the Apache 2.0 license. See the LICENSE file in the project root for full license information.
 
+using System.Runtime.InteropServices;
 using SkiaSharp;
 
 namespace MartinCostello.EurovisionHue;
@@ -12,6 +13,8 @@ internal sealed record Participant(
     IReadOnlyList<string>? AlternateNames = default) : IEquatable<Participant>
 {
     public static readonly Participant Unknown = new("EUR", "Unknown", "🇪🇺");
+
+    private const int BytesPerPixel = 4;
 
     private IReadOnlyList<Color>? _colors;
 
@@ -39,42 +42,72 @@ internal sealed record Participant(
             var type = typeof(Participant);
 
             using var stream = type.Assembly.GetManifestResourceStream($"{type.Namespace}.Flags.{Id}.png");
-            using var image = SKBitmap.Decode(stream);
+            using var codec = SKCodec.Create(stream);
 
-            var histogram = new Dictionary<Color, int>();
+            // Decode to a known unpremultiplied RGBA layout so that the pixels can be read
+            // directly from the bitmap's memory, rather than with a native call per pixel.
+            var info = codec.Info
+                .WithColorType(SKColorType.Rgba8888)
+                .WithAlphaType(SKAlphaType.Unpremul);
+
+            using var image = SKBitmap.Decode(codec, info);
+
+            // Histogram of the packed RGB values to the number of pixels of that color
+            var histogram = new Dictionary<int, int>();
+            var totalPixels = 0;
+
+            var pixels = image.GetPixelSpan();
+            var rowBytes = image.RowBytes;
+            var rowLength = image.Width * BytesPerPixel;
+
+            // Flags mostly consist of long horizontal runs of the same color, so
+            // only touch the histogram when the color changes rather than per pixel.
+            var current = -1;
+            var run = 0;
 
             for (int y = 0; y < image.Height; y++)
             {
-                for (int x = 0; x < image.Width; x++)
-                {
-                    var pixel = image.GetPixel(x, y);
+                var row = pixels.Slice(y * rowBytes, rowLength);
 
-                    if (pixel.Alpha < 128 || (pixel.Red + pixel.Green + pixel.Blue == 0))
+                for (int x = 0; x < row.Length; x += BytesPerPixel)
+                {
+                    var rgb = (row[x] << 16) | (row[x + 1] << 8) | row[x + 2];
+
+                    if (row[x + 3] < 128 || rgb == 0)
                     {
                         // Skip mostly transparent pixels and black pixels
                         continue;
                     }
 
-                    var color = new Color(pixel.Red, pixel.Green, pixel.Blue);
-
-                    if (!histogram.TryGetValue(color, out var value))
+                    if (rgb != current)
                     {
-                        value = 0;
+                        if (run > 0)
+                        {
+                            CollectionsMarshal.GetValueRefOrAddDefault(histogram, current, out _) += run;
+                        }
+
+                        current = rgb;
+                        run = 0;
                     }
 
-                    histogram[color] = value + 1;
+                    run++;
+                    totalPixels++;
                 }
+            }
+
+            if (run > 0)
+            {
+                CollectionsMarshal.GetValueRefOrAddDefault(histogram, current, out _) += run;
             }
 
             // Remove any colors that represent less than 1% of the total
             // pixels from compression artifacts or small details (like a crest).
-            var totalPixels = histogram.Values.Sum();
             var threshold = totalPixels * 0.01;
 
             var colors = histogram
                 .Where((p) => p.Value >= threshold)
                 .OrderByDescending((p) => p.Value)
-                .Select((p) => p.Key);
+                .Select((p) => new Color((p.Key >> 16) & 0xFF, (p.Key >> 8) & 0xFF, p.Key & 0xFF));
 
             _colors = [.. colors];
         }
